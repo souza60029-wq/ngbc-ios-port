@@ -1,5 +1,6 @@
-// video.cpp - GPU do Xbox 360 (v2): vsync a 60 Hz, processador de comandos PM4, estado da GPU e gravador de desenhos.
+// video.cpp - GPU do Xbox 360 (v1): vsync a 60 Hz, processador de comandos PM4 minimo e relatorio do estado.
 #include "ngbc.h"
+#include "gpu_soft.h"
 
 #include <atomic>
 #include <chrono>
@@ -35,6 +36,8 @@ static ShaderRef g_shader[2];              // 0 = vertex, 1 = pixel
 static const char* g_dump_dir = nullptr;   // pasta para despejar dados crus (NGBC_DUMP_DIR); nulo no iPhone
 static std::set<uint64_t> g_seen;
 static int g_draw_n = 0, g_tex_dumped = 0, g_vb_dumped = 0;
+static bool g_nosoft = false;
+static std::atomic<uint64_t> g_frame_counter{0};
 
 static uint64_t fnv(const uint8_t* p, size_t n)
 {
@@ -61,14 +64,16 @@ static void guest_copy(uint32_t addr, std::vector<uint8_t>& out, size_t n)
     memcpy(out.data(), g_base + addr, n);   // memoria nao mapeada vira pagina zerada sob demanda
 }
 
-static void load_shader(uint32_t type, uint32_t addr_virt, uint32_t size_dw, const uint32_t* inline_words)
+static void load_shader(uint32_t type, uint32_t addr_virt, uint32_t size_dw, const std::vector<uint32_t>* inline_words)
 {
     if (type > 1 || size_dw == 0 || size_dw > 0x4000) return;
+    std::vector<uint32_t> w(size_dw);
+    for (uint32_t i = 0; i < size_dw; i++) w[i] = inline_words ? (*inline_words)[i] : rd32(addr_virt + i * 4);
     std::vector<uint8_t> code(size_dw * 4);
-    if (inline_words) for (uint32_t i = 0; i < size_dw; i++) { uint32_t w = __builtin_bswap32(inline_words[i]); memcpy(&code[i * 4], &w, 4); }
-    else guest_copy(addr_virt, code, size_dw * 4);
+    for (uint32_t i = 0; i < size_dw; i++) { uint32_t b = __builtin_bswap32(w[i]); memcpy(&code[i * 4], &b, 4); }   // arquivo em big-endian
     uint64_t h = fnv(code.data(), code.size());
     g_shader[type] = { addr_virt, size_dw };
+    soft_load_shader((int)type, w);
     if (g_seen.insert(h ^ type).second && g_seen.size() < 600)
     {
         char name[96];
@@ -215,6 +220,13 @@ static void exec_packet(Reader& r, int depth)
         {
             uint64_t sn = g_swaps++;
             if (sn < 6) { fprintf(stderr, "[gpu] troca #%llu:", (unsigned long long)sn); for (uint32_t i = 0; i < count && i < 6; i++) fprintf(stderr, " %08X", r.next()); fprintf(stderr, "\n"); }
+            g_frame_counter++;
+            if (g_dump_dir && (sn < 4 || (sn % 30 == 0 && sn < 400)))
+            {
+                int fw, fh; const uint8_t* fb = soft_frame(&fw, &fh);
+                char name[512]; snprintf(name, sizeof name, "%s/frame_%04llu.png", g_dump_dir, (unsigned long long)sn);
+                soft_write_png(name, fb, fw, fh);
+            }
             break;
         }
         case 0x2D:   // SET_CONSTANT: escreve registradores (ALU, fetch, bool, loop, regs)
@@ -250,8 +262,8 @@ static void exec_packet(Reader& r, int depth)
         {
             uint32_t d0 = r.next(), d1 = r.next(), sz = d1 & 0xFFFF;
             std::vector<uint32_t> words;
-            for (uint32_t i = 0; i < sz && i + 2 < count; i++) words.push_back(__builtin_bswap32(r.next()));
-            if (words.size() == sz) load_shader(d0 & 3, 0, sz, words.data());
+            for (uint32_t i = 0; i < sz && i + 2 < count; i++) words.push_back(r.next());
+            if (words.size() == sz) load_shader(d0 & 3, 0, sz, &words);
             break;
         }
         case 0x22:   // DRAW_INDX
@@ -262,10 +274,11 @@ static void exec_packet(Reader& r, int depth)
             if (src == 0 && count >= 4)
             {
                 uint32_t ibase = phys2virt(r.next() & 0x1FFFFFFC); r.next();
-                for (uint32_t i = 0; i < cnt && i < 24; i++) idx.push_back(i32 ? rd32(ibase + i * 4) : rd16(ibase + i * 2));
+                for (uint32_t i = 0; i < cnt && i < 65536; i++) idx.push_back(i32 ? rd32(ibase + i * 4) : rd16(ibase + i * 2));
             }
             g_draws++;
             log_draw(prim, cnt, src, i32, idx);
+            if (!g_nosoft) soft_draw(prim, cnt, idx);
             break;
         }
         case 0x36:   // DRAW_INDX_2
@@ -273,9 +286,10 @@ static void exec_packet(Reader& r, int depth)
             uint32_t init = r.next(), cnt = init >> 16, prim = init & 0x3F, src = (init >> 6) & 3; bool i32 = (init >> 11) & 1;
             std::vector<uint32_t> idx;
             if (src == 1)   // indices dentro do pacote
-                for (uint32_t i = 0; i < cnt && i < 24; i++) { uint32_t w = rd32(r.base + ((r.ring ? (r.pos + i / (i32 ? 1 : 2)) % r.size_dw : r.pos + i / (i32 ? 1 : 2)) * 4)); idx.push_back(i32 ? w : (i & 1 ? (w & 0xFFFF) : (w >> 16))); }
+                for (uint32_t i = 0; i < cnt && i < 65536; i++) { uint32_t w = rd32(r.base + ((r.ring ? (r.pos + i / (i32 ? 1 : 2)) % r.size_dw : r.pos + i / (i32 ? 1 : 2)) * 4)); idx.push_back(i32 ? w : (i & 1 ? (w & 0xFFFF) : (w >> 16))); }
             g_draws++;
             log_draw(prim, cnt, src, i32, idx);
+            if (!g_nosoft) soft_draw(prim, cnt, idx);
             break;
         }
         default: break;
@@ -355,6 +369,15 @@ static void start_cp_once()
 {
     if (g_cp_started.exchange(true)) return;
     g_dump_dir = getenv("NGBC_DUMP_DIR");
+    g_nosoft = getenv("NGBC_NOSOFT") != nullptr;
+    {
+        static auto r32 = [](uint32_t a) -> uint32_t { return rd32(a); };
+        static auto r16 = [](uint32_t a) -> uint16_t { return rd16(a); };
+        static auto r8 = [](uint32_t a) -> uint8_t { return rd8(a); };
+        SoftEnv env{ g_reg, +r32, +r16, +r8 };
+        soft_init(env);
+        soft_clear(0x000000FF);
+    }
     kernel_spawn_thread(cp_body);
 }
 
@@ -408,4 +431,11 @@ PPC_FUNC(__imp__VdQueryVideoMode)
     uint32_t p = ctx.r3.u32;
     wr32(p + 0x00, 1280); wr32(p + 0x04, 720); wr32(p + 0x08, 0); wr32(p + 0x0C, 1); wr32(p + 0x10, 1);
     wr32(p + 0x14, 0x42700000); wr32(p + 0x18, 1);
+}
+
+// quadro mais recente (RGBA 8 bits); *counter aumenta a cada troca de quadro
+const uint8_t* ngbc_get_frame(int* w, int* h, uint64_t* counter)
+{
+    if (counter) *counter = g_frame_counter.load();
+    return soft_frame(w, h);
 }
