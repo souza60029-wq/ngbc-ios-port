@@ -7,6 +7,9 @@ echo "entrada: $ENTRY"
 mkdir -p obj logs Payload/NGBC.app/game
 curl -sS -L --fail -o game.pkg "https://github.com/souza60029-wq/ngbc-ios-port/releases/download/v1.0/B26872135B74C4F9A63367A857857D22456064C258"
 python3 tools/stfs_extract.py game.pkg game_extracted > logs/stfs.txt
+# no aparelho, leitura em endereco quase nulo mapeia a pagina zero e segue (esconde o travamento em vez de fechar o app)
+sed -i '' 's/if (ga >= 0x10000 \&\& repeat < 3)/if (repeat < 3)/' runtime/runtime.cpp
+grep -n "if (repeat < 3)" runtime/runtime.cpp || echo "aviso: tolerancia a endereco nulo nao aplicada"
 cat > compile_one.sh <<'EOF_SH'
 #!/bin/bash
 f="$1"; b=$(basename "$f" .cpp)
