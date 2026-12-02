@@ -122,9 +122,10 @@ done
 ls -l "$L/gpu" | head -80 > "$L/gpu_lista.txt" || true
 echo "=== funcoes extras descobertas durante o teste:"
 cat "$L/extra_found.txt"
-for fn in _xstart; do
+# codigo recompilado das funcoes que aparecem no rastro da ultima falha (e da entrada), para eu ler
+for fn in _xstart $(grep -oE 'sub_[0-9A-F]{8}' "$L/run.txt" | awk '!s[$0]++' | head -n 8); do
   F=$(grep -l "PPC_FUNC_IMPL(__imp__$fn)" ppc_out/ppc_recomp.*.cpp | head -n1 || true)
-  [ -n "$F" ] && awk -v f="PPC_FUNC_IMPL(__imp__$fn)" 'index($0,f){p=1} p{print} p&&/^}/{exit}' "$F" | head -n 220 > "$L/src_$fn.txt" || true
+  [ -n "$F" ] && awk -v f="PPC_FUNC_IMPL(__imp__$fn)" 'index($0,f){p=1} p{print} p&&/^}/{exit}' "$F" | head -n 400 > "$L/src_$fn.txt" || true
 done
 echo "=== fim da ultima execucao:"
 head -n 100 "$L/run.txt"
