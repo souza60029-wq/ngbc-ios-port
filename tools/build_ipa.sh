@@ -23,7 +23,7 @@ if grep -q FALHOU logs/compilacao.txt; then
   exit 1
 fi
 xcrun --sdk iphoneos clang++ -target arm64-apple-ios15.0 -isysroot "$SDK" -std=c++20 -fobjc-arc -O1 -w -c src/app.mm -o obj/app.o
-xcrun --sdk iphoneos clang++ -target arm64-apple-ios15.0 -isysroot "$SDK" obj/*.o -framework UIKit -framework Foundation -o Payload/NGBC.app/NGBC
+xcrun --sdk iphoneos clang++ -target arm64-apple-ios15.0 -isysroot "$SDK" obj/*.o -framework UIKit -framework Foundation -framework CoreGraphics -framework QuartzCore -o Payload/NGBC.app/NGBC
 cp dump/img_image.bin Payload/NGBC.app/image.bin
 cp -R game_extracted/data game_extracted/media Payload/NGBC.app/game/
 cat > Payload/NGBC.app/Info.plist <<'EOF_PLIST'
