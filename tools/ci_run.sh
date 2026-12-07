@@ -63,6 +63,8 @@ gen_cpp() {
   grep -ohE '__imp__[A-Za-z0-9_]+' ppc_out/ppc_recomp_shared.h ppc_out/ppc_func_mapping.cpp | grep -v '__imp__sub_' | sort -u > "$L/imports.txt"
   python tools/gen_stubs.py "$L/imports.txt" ppc_out/stubs_gen.cpp
 }
+# endereco quase nulo: mapeia a pagina zero e segue (o travamento ja foi diagnosticado; assim o jogo avanca)
+sed -i 's/if (ga >= 0x10000 \&\& repeat < 3)/if (repeat < 3)/' runtime/runtime.cpp
 
 # compila tudo (Linux) e liga; funcoes chamadas mas nao recompiladas viram stubs que avisam
 cat > compile_one.sh <<'EOF_SH'
