@@ -20,13 +20,17 @@ mkdir -p dump
 DUMP=$(find xr_build -type f -name XenonDump -perm -u+x | head -n1)
 "$DUMP" game_extracted/default.xex dump/img
 cp dump/img_manifest.txt "$L/manifest.txt"
+# tabelas de salto (switch): o XenonAnalyse nao acha nenhuma neste jogo, entao procuramos nos mesmos
+python tools/find_switches.py dump/img_image.bin "$L/manifest.txt" > "$L/switch_mine.toml" 2> "$L/switch_report.txt" || true
+head -n 3 "$L/switch_report.txt"
+cat "$L/switch_tables.toml" "$L/switch_mine.toml" > "$L/switch_all.toml"
 XR=$(find xr_build -type f -name XenonRecomp -perm -u+x | head -n1)
 CTX=$(find XenonRecomp -name ppc_context.h | head -n1)
 cat > xr_base.toml <<EOF_TOML
 [main]
 file_path = "game_extracted/default.xex"
 out_directory_path = "ppc_out"
-switch_table_file_path = "$L/switch_tables.toml"
+switch_table_file_path = "$L/switch_all.toml"
 savegprlr_14_address = 0x822AB790
 restgprlr_14_address = 0x822AB7E0
 savefpr_14_address = 0x822ABF00
@@ -63,7 +67,8 @@ gen_cpp() {
   grep -ohE '__imp__[A-Za-z0-9_]+' ppc_out/ppc_recomp_shared.h ppc_out/ppc_func_mapping.cpp | grep -v '__imp__sub_' | sort -u > "$L/imports.txt"
   python tools/gen_stubs.py "$L/imports.txt" ppc_out/stubs_gen.cpp
 }
-# endereco quase nulo: mapeia a pagina zero e segue (o travamento ja foi diagnosticado; assim o jogo avanca)
+
+# endereco quase nulo: mapeia a pagina zero e segue (assim o jogo avanca mesmo com algum erro ainda nao achado)
 sed -i 's/if (ga >= 0x10000 \&\& repeat < 3)/if (repeat < 3)/' runtime/runtime.cpp
 
 # compila tudo (Linux) e liga; funcoes chamadas mas nao recompiladas viram stubs que avisam
@@ -118,14 +123,15 @@ for it in 1 2 3 4 5 6 7 8 9 10; do
   A=$(grep -oE 'nao resolvida: ctr=[0-9A-F]{8}' "$L/run.txt" | head -n1 | grep -oE '[0-9A-F]{8}$' || true)
   if [ -z "$A" ]; then break; fi
   if grep -qx "$A" "$L/extra_found.txt"; then echo "o mesmo endereco $A voltou a falhar; parando"; break; fi
+  if grep -qi "0x$A" "$L/switch_all.toml"; then echo "$A e rotulo de uma tabela de salto; parando"; break; fi
   echo "funcao nao descoberta: $A (adicionada)"
   echo "$A" >> "$L/extra_found.txt"
 done
 ls -l "$L/gpu" | head -80 > "$L/gpu_lista.txt" || true
 echo "=== funcoes extras descobertas durante o teste:"
 cat "$L/extra_found.txt"
-# codigo recompilado das funcoes que aparecem no rastro da ultima falha (e da entrada), para eu ler
-for fn in _xstart $(grep -oE 'sub_[0-9A-F]{8}' "$L/run.txt" | awk '!s[$0]++' | head -n 8); do
+# codigo recompilado das funcoes do rastro da ultima falha e do formatador de texto, para eu ler
+for fn in _xstart sub_822B5698 sub_822C7428 sub_822C4B40 $(grep -oE 'sub_[0-9A-F]{8}' "$L/run.txt" | awk '!s[$0]++' | head -n 8); do
   F=$(grep -l "PPC_FUNC_IMPL(__imp__$fn)" ppc_out/ppc_recomp.*.cpp | head -n1 || true)
   [ -n "$F" ] && awk -v f="PPC_FUNC_IMPL(__imp__$fn)" 'index($0,f){p=1} p{print} p&&/^}/{exit}' "$F" | head -n 400 > "$L/src_$fn.txt" || true
 done
