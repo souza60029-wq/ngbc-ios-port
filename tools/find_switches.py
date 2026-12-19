@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Acha tabelas de salto (switch) no codigo do jogo e gera entradas [[switch]] para o XenonRecomp.
 O XenonAnalyse nao achou nenhuma neste jogo; sem tabela, o 'bctr' vira chamada indireta e quebra o fluxo.
+Padroes reconhecidos:
+  1) tabela absoluta:  cmplwi; lis/addi (tabela); slwi; lwzx; mtctr; bctr
+  2) tabela de deslocamentos: cmplwi; lis/addi (tabela); lbzx/lhzx; lis/addi (base); add; mtctr; bctr
 Uso: find_switches.py imagem.bin manifest.txt > tabelas.toml     (relatorio em stderr)
 """
 import re
@@ -11,11 +14,22 @@ img = open(sys.argv[1], "rb").read()
 manifest = open(sys.argv[2]).read()
 BASE = 0x82000000
 BCTR = 0x4E800420
+NOP = 0x60000000
 
 
 def u32(va):
     o = va - BASE
     return struct.unpack(">I", img[o:o + 4])[0] if 0 <= o <= len(img) - 4 else 0
+
+
+def u8(va):
+    o = va - BASE
+    return img[o] if 0 <= o < len(img) else 0
+
+
+def u16(va):
+    o = va - BASE
+    return struct.unpack(">H", img[o:o + 2])[0] if 0 <= o <= len(img) - 2 else 0
 
 
 secs = [(n, int(va, 16), int(sz, 16), int(fl))
@@ -37,17 +51,21 @@ def fields(w):
 
 def dest_of(w):
     """registrador escrito por uma instrucao conhecida (ou None)"""
+    if w == NOP:
+        return None
     op, rt, ra, rb = fields(w)
-    if op in (14, 15, 32, 34, 40, 42, 36):          # addi addis lwz lbz lhz lha
-        return rt if op != 36 else None
+    if op in (14, 15, 32, 34, 40, 42):               # addi addis lwz lbz lhz lha
+        return rt
     if op in (24, 25, 26, 27, 28, 29):               # ori oris xori xoris andi andis
         return ra
     if op == 21 or op == 20:                         # rlwinm rlwimi
         return ra
     if op == 31:
         xo = (w >> 1) & 0x3FF
-        if xo in (23, 87, 279, 343, 266, 40, 235, 8, 10, 104, 28, 444, 24, 536, 792, 824):
-            return rt if xo in (23, 87, 279, 343, 266, 40, 235, 8, 10, 104) else ra
+        if xo in (23, 87, 279, 343, 266, 40, 235, 8, 10, 104):
+            return rt
+        if xo in (28, 444, 24, 536, 792, 824, 954, 922):
+            return ra
     return None
 
 
@@ -84,8 +102,15 @@ def const_of(ws, reg):
     return None
 
 
+def find_bound(ws, rn):
+    for addr, w in ws:
+        if (w >> 26) == 10 and ((w >> 16) & 31) == rn:    # cmplwi crX, rn, K
+            return (w & 0xFFFF) + 1
+    return 0
+
+
 def analyze(a):
-    ws = prev_words(a, 40)
+    ws = prev_words(a, 48)
     mt = None
     for addr, w in ws[:14]:
         if (w & 0xFC1FFFFF) == 0x7C0903A6:
@@ -100,47 +125,77 @@ def analyze(a):
         return None, "definicao de CTR nao encontrada"
     dadr, dw = d
     op, rt, ra, rb = fields(dw)
-    if not (op == 31 and ((dw >> 1) & 0x3FF) == 23):
-        return None, "definicao de CTR nao e lwzx (op=%d xo=%d)" % (op, (dw >> 1) & 0x3FF)
+    xo = (dw >> 1) & 0x3FF
     before2 = [x for x in ws if x[0] < dadr]
-    for base_reg, idx_reg in ((ra, rb), (rb, ra)):
-        table = const_of(before2, base_reg)
-        di = closest_def(before2, idx_reg)
-        if table is None or not di:
-            continue
-        iw = di[1]
-        iop, irs, ira, irb = fields(iw)
-        if not (iop == 21 and ((iw >> 11) & 31) == 2 and ((iw >> 6) & 31) == 0 and ((iw >> 1) & 31) == 29):
-            continue
-        rn = irs                                      # registrador do indice (antes do deslocamento)
-        rest = [x for x in before2 if x[0] < di[0]]
-        bound = None
-        for addr, w in rest + [x for x in before2 if x[0] >= di[0]]:
-            if (w >> 26) == 10 and ((w >> 16) & 31) == rn:    # cmplwi crX, rn, K
-                bound = (w & 0xFFFF) + 1
-                break
-        n = bound if bound and bound <= 1024 else 0
-        labels = []
-        i = 0
-        while True:
-            if n and i >= n:
-                break
-            t = u32(table + 4 * i)
-            if not in_code(t):
-                break
-            labels.append(t)
-            i += 1
-            if not n and i >= 256:
-                break
-        if len(labels) < 2:
-            continue
-        return dict(base=a, r=rn, labels=labels, table=table, bounded=bool(n)), None
-    return None, "padrao lwzx: base/indice nao reconhecidos"
+
+    # ---- padrao 1: tabela absoluta (lwzx)
+    if op == 31 and xo == 23:
+        for base_reg, idx_reg in ((ra, rb), (rb, ra)):
+            table = const_of(before2, base_reg)
+            di = closest_def(before2, idx_reg)
+            if table is None or not di:
+                continue
+            iw = di[1]
+            iop, irs, ira, irb = fields(iw)
+            if not (iop == 21 and ((iw >> 11) & 31) == 2 and ((iw >> 6) & 31) == 0 and ((iw >> 1) & 31) == 29):
+                continue
+            rn = irs
+            bound = find_bound(before2, rn)
+            n = bound if 0 < bound <= 1024 else 0
+            labels, i = [], 0
+            while True:
+                if n and i >= n:
+                    break
+                t = u32(table + 4 * i)
+                if not in_code(t):
+                    break
+                labels.append(t)
+                i += 1
+                if not n and i >= 256:
+                    break
+            if len(labels) >= 2:
+                return dict(base=a, r=rn, labels=labels, table=table, bounded=bool(n), kind="abs"), None
+        return None, "padrao lwzx: base/indice nao reconhecidos"
+
+    # ---- padrao 2: tabela de deslocamentos (lbzx/lhzx) + base + add
+    if op == 31 and xo == 266:
+        for off_reg, base_reg in ((ra, rb), (rb, ra)):
+            d2 = closest_def(before2, off_reg)
+            if not d2:
+                continue
+            lw = d2[1]
+            lop, lrt, lra, lrb = fields(lw)
+            lxo = (lw >> 1) & 0x3FF
+            if not (lop == 31 and lxo in (87, 279)):
+                continue
+            esz = 1 if lxo == 87 else 2
+            base = const_of(before2, base_reg)
+            if base is None:
+                continue
+            before3 = [x for x in ws if x[0] < d2[0]]
+            for tab_reg, idx_reg in ((lra, lrb), (lrb, lra)):
+                table = const_of(before3, tab_reg)
+                if table is None:
+                    continue
+                rn = idx_reg
+                bound = find_bound(before3, rn)
+                if not (0 < bound <= 512):
+                    continue
+                offs = [u8(table + i) if esz == 1 else u16(table + 2 * i) for i in range(bound)]
+                for mult in (1, 4):
+                    tg = [base + o * mult for o in offs]
+                    if all(in_code(t) for t in tg):
+                        return dict(base=a, r=rn, labels=tg, table=table, bounded=True, kind="off%d*%d" % (esz, mult)), None
+                return None, "tabela de deslocamentos sem destinos validos (base 0x%08X)" % base
+        return None, "padrao add: deslocamento/base nao reconhecidos"
+
+    return None, "definicao de CTR nao e tabela (op=%d xo=%d)" % (op, xo)
 
 
 def dis(w):
     op, rt, ra, rb = fields(w)
     if w == BCTR: return "bctr"
+    if w == NOP: return "nop"
     if (w & 0xFC1FFFFF) == 0x7C0903A6: return "mtctr r%d" % rt
     if op == 15: return "addis r%d,r%d,0x%X" % (rt, ra, w & 0xFFFF)
     if op == 14: return "addi r%d,r%d,%d" % (rt, ra, sext16(w & 0xFFFF))
@@ -155,12 +210,12 @@ def dis(w):
     if op == 18: return "b %+d" % (((w & 0x03FFFFFC) ^ 0x2000000) - 0x2000000)
     if op == 31:
         xo = (w >> 1) & 0x3FF
-        names = {23: "lwzx", 87: "lbzx", 279: "lhzx", 343: "lhax", 266: "add", 40: "subf", 444: "or", 28: "and", 24: "slw", 536: "srw", 792: "sraw"}
+        names = {23: "lwzx", 87: "lbzx", 279: "lhzx", 343: "lhax", 266: "add", 40: "subf", 444: "or", 28: "and", 24: "slw", 536: "srw", 792: "sraw", 954: "extsb"}
         return "%s r%d,r%d,r%d" % (names.get(xo, "xo%d" % xo), rt, ra, rb)
     return "%08X" % w
 
 
-found, unmatched = [], []
+found, unmatched, ptrcalls = [], [], 0
 for lo, hi in code:
     for a in range(lo, hi, 4):
         if u32(a) != BCTR:
@@ -168,16 +223,23 @@ for lo, hi in code:
         res, why = analyze(a)
         if res:
             found.append(res)
+        elif why.startswith("definicao de CTR nao e tabela (op=32"):
+            ptrcalls += 1                       # chamada indireta por ponteiro (lwz + mtctr + bctr): nao e switch
         else:
             unmatched.append((a, why))
 
-sys.stderr.write("bctr encontrados: %d | tabelas reconhecidas: %d | sem reconhecimento: %d\n" % (len(found) + len(unmatched), len(found), len(unmatched)))
-for a, why in unmatched[:60]:
+sys.stderr.write("bctr encontrados: %d | tabelas reconhecidas: %d | saltos por ponteiro (ignorados): %d | sem reconhecimento: %d\n"
+                 % (len(found) + len(unmatched) + ptrcalls, len(found), ptrcalls, len(unmatched)))
+kinds = {}
+for s in found:
+    kinds[s["kind"]] = kinds.get(s["kind"], 0) + 1
+sys.stderr.write("tipos: %s\n" % kinds)
+for a, why in unmatched[:40]:
     sys.stderr.write("\n--- bctr em 0x%08X: %s\n" % (a, why))
-    for addr, w in reversed(prev_words(a, 14)):
+    for addr, w in reversed(prev_words(a, 16)):
         sys.stderr.write("    %08X: %s\n" % (addr, dis(w)))
-for s in found[:5]:
-    sys.stderr.write("exemplo: bctr 0x%08X tabela 0x%08X r%d %d entradas%s\n" % (s["base"], s["table"], s["r"], len(s["labels"]), "" if s["bounded"] else " (sem limite)"))
+for s in found[:4]:
+    sys.stderr.write("exemplo: bctr 0x%08X tabela 0x%08X r%d %d entradas (%s)\n" % (s["base"], s["table"], s["r"], len(s["labels"]), s["kind"]))
 
 for s in found:
     print("[[switch]]")
